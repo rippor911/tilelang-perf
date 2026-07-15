@@ -123,14 +123,24 @@ run_logged static_audit \
     --json-output "$OUT_DIR/static_audit.json" \
     --report-output "$OUT_DIR/static_audit.txt"
 
-run_logged sample_profile \
-  python tools/moe_perf/profile_sample.py \
-    --mode "$SAMPLE_MODE" \
-    --config-file "$CONFIG_FILE" \
-    --warmup "$WARMUP" \
-    --iterations "$ITERATIONS" \
-    --repeat "$REPEAT" \
-    --output-dir "$OUT_DIR/sample"
+SAMPLE_CMD=(
+  python tools/moe_perf/profile_sample.py
+  --mode "$SAMPLE_MODE"
+  --config-file "$CONFIG_FILE"
+  --warmup "$WARMUP"
+  --iterations "$ITERATIONS"
+  --repeat "$REPEAT"
+  --output-dir "$OUT_DIR/sample"
+)
+if [[ "$CLEAR_CACHE" -eq 1 ]]; then
+  SAMPLE_CMD+=(--tilelang-cache-cleared)
+fi
+run_logged sample_profile "${SAMPLE_CMD[@]}"
+if [[ "$SAMPLE_MODE" == "diagnostic-stage" ]]; then
+  echo "INFO diagnostic_report=$OUT_DIR/sample/diagnostic_report.md"
+else
+  echo "INFO sample_report=$OUT_DIR/sample/sample_report.md"
+fi
 
 if [[ ! -f "$SUBMISSION_PATH" ]]; then
   echo "SKIP submission_profile reason=race_tests/moe/submission.py is not available"
@@ -142,6 +152,23 @@ else
       --iterations "$ITERATIONS" \
       --repeat "$REPEAT" \
       --output-dir "$OUT_DIR/submission"
+fi
+
+SAMPLE_JSONL="$OUT_DIR/sample/profile_sample.jsonl"
+SUBMISSION_JSONL="$OUT_DIR/submission/profile_submission.jsonl"
+REPORT_PATH="$OUT_DIR/report.md"
+if [[ "$SAMPLE_MODE" == "diagnostic-stage" ]]; then
+  echo "SKIP analyze_report reason=diagnostic-stage output is not an official whole-call benchmark"
+elif [[ ! -f "$SUBMISSION_JSONL" ]]; then
+  echo "SKIP analyze_report reason=submission profile JSONL is unavailable"
+elif [[ ! -f "$SAMPLE_JSONL" ]]; then
+  echo "SKIP analyze_report reason=sample profile JSONL is unavailable"
+else
+  run_logged analyze_report \
+    python tools/moe_perf/analyze_results.py \
+      --baseline "$SAMPLE_JSONL" \
+      --candidate "$SUBMISSION_JSONL" \
+      --output "$REPORT_PATH"
 fi
 
 echo "Done. Outputs are under $OUT_DIR"

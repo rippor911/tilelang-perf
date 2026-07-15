@@ -10,6 +10,7 @@ import importlib.metadata
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -28,7 +29,6 @@ KEY_FILES = [
 OPTIONAL_IMPORTS = [
     ("torch", "torch"),
     ("tilelang", "tilelang"),
-    ("tvm", "tvm"),
     ("apache-tvm-ffi", "tvm_ffi"),
 ]
 
@@ -139,6 +139,13 @@ def _git_info(root: Path | None) -> dict:
     }
 
 
+def _metadata_version(distribution: str) -> str | None:
+    try:
+        return importlib.metadata.version(distribution)
+    except importlib.metadata.PackageNotFoundError:
+        return None
+
+
 def _import_probe(display_name: str, module_name: str, timeout: float = 12.0) -> dict:
     script = (
         "import importlib, json, importlib.metadata as md\n"
@@ -163,6 +170,45 @@ def _import_probe(display_name: str, module_name: str, timeout: float = 12.0) ->
         "module": module_name,
         "importable": bool(payload.get("ok")) and code == 0,
         "version": payload.get("version"),
+        "metadata_version": _metadata_version(display_name),
+        "error": payload.get("error") or (stderr if code != 0 else None),
+    }
+
+
+def _tvm_after_tilelang_probe(timeout: float = 12.0) -> dict:
+    script = (
+        "import importlib, json, importlib.metadata as md\n"
+        "payload={'module':'tvm','importable':False,'version':None,'target_maca_ok':False,'target_maca':None,'error':None}\n"
+        "try:\n"
+        "    tilelang=importlib.import_module('tilelang')\n"
+        "    payload['tilelang_imported_first']=True\n"
+        "    tvm=importlib.import_module('tvm')\n"
+        "    payload['importable']=True\n"
+        "    payload['version']=getattr(tvm, '__version__', None)\n"
+        "    try:\n"
+        "        target=tvm.target.Target('maca')\n"
+        "        payload['target_maca_ok']=True\n"
+        "        payload['target_maca']=str(target)\n"
+        "    except Exception as exc:\n"
+        "        payload['target_maca_error']=type(exc).__name__ + ': ' + str(exc)\n"
+        "except Exception as exc:\n"
+        "    payload['error']=type(exc).__name__ + ': ' + str(exc)\n"
+        "print(json.dumps(payload))\n"
+    )
+    code, stdout, stderr = _run([sys.executable, "-c", script], timeout=timeout)
+    try:
+        payload = json.loads(stdout.splitlines()[-1]) if stdout else {}
+    except json.JSONDecodeError:
+        payload = {}
+    return {
+        "module": "tvm",
+        "importable": bool(payload.get("importable")) and code == 0,
+        "version": payload.get("version"),
+        "metadata_version": _metadata_version("apache-tvm") or _metadata_version("tvm"),
+        "tilelang_imported_first": bool(payload.get("tilelang_imported_first")),
+        "target_maca_ok": bool(payload.get("target_maca_ok")) and code == 0,
+        "target_maca": payload.get("target_maca"),
+        "target_maca_error": payload.get("target_maca_error"),
         "error": payload.get("error") or (stderr if code != 0 else None),
     }
 
@@ -188,6 +234,47 @@ def _torch_cuda_available(timeout: float = 12.0) -> dict:
     }
 
 
+def _parse_first(patterns: Sequence[str], text: str) -> str | None:
+    for pattern in patterns:
+        match = re.search(pattern, text, flags=re.IGNORECASE)
+        if match:
+            return " ".join(group for group in match.groups() if group)
+    return None
+
+
+def _mx_smi_info(path: str | None) -> dict:
+    if not path:
+        return {
+            "available": False,
+            "physical_memory": None,
+            "slice_ratio": None,
+            "memory_quota": None,
+            "maca_version": None,
+            "error": "mx-smi not found",
+        }
+    code, stdout, stderr = _run([path], timeout=8.0)
+    combined = f"{stdout}\n{stderr}"
+    return {
+        "available": code == 0,
+        "exit_code": code,
+        "physical_memory": _parse_first(
+            [
+                r"(?:physical\s+)?(?:memory|vram|hbm)[^\n:|]*[:|]?\s*([0-9]+(?:\.[0-9]+)?)\s*(GiB|MiB|GB|MB)",
+                r"(?:total)[^\n:|]*(?:memory|vram|hbm)[^\n:|]*[:|]?\s*([0-9]+(?:\.[0-9]+)?)\s*(GiB|MiB|GB|MB)",
+            ],
+            combined,
+        ),
+        "slice_ratio": _parse_first([r"slice\s*(?:ratio)?[^\n:|]*[:|]\s*([0-9./%]+)"], combined),
+        "memory_quota": _parse_first(
+            [r"(?:memory|vram|hbm)\s*quota[^\n:|]*[:|]\s*([0-9]+(?:\.[0-9]+)?)\s*(GiB|MiB|GB|MB|%)"],
+            combined,
+        ),
+        "maca_version": _parse_first([r"MACA\s*(?:Version|version)?[^\n:|]*[:|]\s*([A-Za-z0-9._+-]+)"], combined),
+        "raw_excerpt": combined[:2000],
+        "error": stderr if code != 0 else None,
+    }
+
+
 def _key_files(root: Path | None) -> list[dict]:
     base = root or Path.cwd()
     files = []
@@ -206,8 +293,10 @@ def _key_files(root: Path | None) -> list[dict]:
 def collect_environment() -> dict:
     root = find_git_root() or find_git_root(Path(__file__).resolve())
     imports = {name: _import_probe(name, module) for name, module in OPTIONAL_IMPORTS}
+    imports["tvm"] = _tvm_after_tilelang_probe()
     cuda = _torch_cuda_available()
     commands = {name: shutil.which(name) for name in MACA_COMMANDS}
+    mx_smi = _mx_smi_info(commands.get("mx-smi"))
     wsl = _wsl_info()
 
     wsl_static_ok = bool(root) and all(
@@ -220,6 +309,7 @@ def collect_environment() -> dict:
         and bool(commands.get("mxcc"))
         and imports["torch"]["importable"]
         and imports["tilelang"]["importable"]
+        and imports["tvm"]["target_maca_ok"]
         and cuda["cuda_available"]
     )
 
@@ -227,6 +317,7 @@ def collect_environment() -> dict:
         "status": {
             "wsl_static_environment": "PASS" if wsl_static_ok else "WARN",
             "c500_measurement_environment": "PASS" if c500_ok else "SKIP",
+            "comparable_to_official_full_card": False,
         },
         "time": {
             "current_time": _dt.datetime.now(_dt.timezone.utc).astimezone().isoformat(),
@@ -252,6 +343,7 @@ def collect_environment() -> dict:
         "maca": {
             "opt_maca_exists": Path("/opt/maca").exists(),
             "commands": commands,
+            "mx_smi": mx_smi,
         },
         "torch_cuda": cuda,
     }
@@ -267,6 +359,7 @@ def format_text(env: dict) -> str:
         f"Time: {env['time']['current_time']} ({env['time']['timezone']})",
         f"WSL static environment: {env['status']['wsl_static_environment']}",
         f"C500 measurement environment: {env['status']['c500_measurement_environment']}",
+        f"Comparable to official full card: {env['status']['comparable_to_official_full_card']}",
         "",
         f"OS: {env['system']['platform']}",
         f"WSL: {_format_bool(env['system']['wsl']['is_wsl'])}",
@@ -295,8 +388,12 @@ def format_text(env: dict) -> str:
     for name, item in env["imports"].items():
         status = "PASS" if item["importable"] else "WARN"
         suffix = f" version={item['version']}" if item["version"] else ""
+        metadata = f" metadata_version={item['metadata_version']}" if item.get("metadata_version") else ""
+        target = ""
+        if name == "tvm":
+            target = f" target_maca_ok={item.get('target_maca_ok')}"
         error = f" error={item['error']}" if item.get("error") else ""
-        lines.append(f"  {status} {name} importable={item['importable']}{suffix}{error}")
+        lines.append(f"  {status} {name} importable={item['importable']}{suffix}{metadata}{target}{error}")
     lines.extend(
         [
             "",
@@ -307,6 +404,14 @@ def format_text(env: dict) -> str:
     for name, path in env["maca"]["commands"].items():
         status = "PASS" if path else "WARN"
         lines.append(f"  {status} {name}: {path}")
+    mx_smi = env["maca"]["mx_smi"]
+    lines.append(
+        "mx-smi parsed: "
+        f"physical_memory={mx_smi.get('physical_memory')} "
+        f"slice_ratio={mx_smi.get('slice_ratio')} "
+        f"memory_quota={mx_smi.get('memory_quota')} "
+        f"maca_version={mx_smi.get('maca_version')}"
+    )
     lines.append("")
     lines.append(f"torch.cuda.is_available(): {env['torch_cuda']['cuda_available']}")
     if env["torch_cuda"].get("error"):
